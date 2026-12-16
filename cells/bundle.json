@@ -1,6 +1,6 @@
 {
   "git": "https://github.com/voiys/cells",
-  "commit": "eb9ae9615a13c8b7509475fae602e9b69ee5a798",
+  "commit": "c57af723d8091b3eb8c2aeaa8d64b565a7a295ea",
   "cells": {
     "board": "tools/nodecode-board",
     "channels/discord": "rooms/nodecode-channel-discord",
