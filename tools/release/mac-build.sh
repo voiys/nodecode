@@ -111,6 +111,7 @@ if [ "$(cat "$B/openssl/.key" 2>/dev/null || true)" != "$openssl_key" ] || [ ! -
   printf '%s\n' "$openssl_key" > "$B/openssl/.key"
 fi
 "$B/openssl/bin/openssl" version
+sh "$sys"/tools/build/openssl/rwlock-signal-check.sh "$B/openssl"
 export NODECODE_BUILD_MAC_OPENSSL="$B/openssl"
 
 step 'just'

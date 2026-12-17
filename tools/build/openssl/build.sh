@@ -62,6 +62,24 @@ echo "$roots_sha256  $bundle" | shasum -a 256 -c -
 rm -rf "$work/openssl-$version"
 tar -xzf "$tarball" -C "$work"
 cd "$work/openssl-$version"
+# Darwin's pthread_rwlock (libsystem_pthread + XNU psynch_rw_*) corrupts its
+# lock state when interrupted by SBCL's SIGUSR2 (SIG_STOP_FOR_GC) under
+# contention, permanently wedging CRYPTO_THREAD_write_lock. Disable USE_RWLOCK
+# on Apple so OpenSSL uses its existing pthread_mutex_t fallback (the same path
+# it already uses for broken rwlocks on NonStop KLT and glibc RISC-V).
+patch -p1 <<'EOF'
+--- a/crypto/threads_pthread.c
++++ b/crypto/threads_pthread.c
+@@ -67,7 +67,7 @@
+  * Likewise is there a problem with the glibc implementation on riscv.
+  */
+ #if defined(PTHREAD_RWLOCK_INITIALIZER) && !defined(_KLT_MODEL_) \
+-    && !defined(__riscv)
++    && !defined(__riscv) && !defined(__APPLE__)
+ #define USE_RWLOCK
+ #endif
+ 
+EOF
 ./Configure "$target" --prefix="$prefix" --libdir=lib --openssldir=/private/etc/ssl \
   shared no-tests
 make -j "$(sysctl -n hw.ncpu)" >"$work/make.log" 2>&1 || { tail -n 40 "$work/make.log" >&2; exit 1; }
@@ -79,6 +97,10 @@ install_name_tool -id @loader_path/libssl.3.dylib \
 codesign --force --sign - libcrypto.3.dylib libssl.3.dylib
 if otool -L libcrypto.3.dylib libssl.3.dylib | tail -n +2 | grep -F "$prefix"; then
   echo "openssl: a library still names $prefix" >&2
+  exit 1
+fi
+if nm -u libcrypto.3.dylib libssl.3.dylib | grep -E 'pthread_rwlock_'; then
+  echo "openssl: a library still imports pthread_rwlock_* (unsafe under Darwin GC signals)" >&2
   exit 1
 fi
 cp "$bundle" "$prefix/cert.pem"
