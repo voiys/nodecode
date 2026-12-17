@@ -288,12 +288,33 @@ it. => words: the model's and the operator's (restore-image NAME)."
              (format nil "~a~:[: the next launch boots it~;; this organism exits once no turn is in flight, ~
                           and the next launch boots it~]" text restart)))))
 
+(defun saved-images-json (&aux (names (saved-image-names))
+                               (pending (restore-pointer))
+                               (running (getf nlk::*saved-image* :name)))
+  "The saved heaps as a JSON vector of descriptors for structured clients."
+  (map 'vector
+       (lambda (name)
+         (let ((manifest (saved-image-manifest name))
+               (refusal (saved-image-refusal name)))
+           (json-object "name" name
+                        :opt "saved_at" (and manifest (json-value manifest :string "saved_at"))
+                        :opt "build" (and manifest (json-value manifest :string "build"))
+                        :opt "generation" (and manifest (json-value manifest :integer "generation"))
+                        :opt "bytes" (and manifest (json-value manifest :integer "bytes"))
+                        "running" (and (equal name running) t)
+                        "pending" (and (equal name pending) t)
+                        :opt "refusal" refusal)))
+       names))
+
 (define-gateway-route handle-gateway-images-http (env)
-  "GET /api/gateway/images: the saved heaps in words (SAVED-IMAGES-TEXT)."
+  "GET /api/gateway/images: the saved heaps in words (SAVED-IMAGES-TEXT) and
+structured descriptors (SAVED-IMAGES-JSON)."
   (:route :get "/api/gateway/images" "images")
   ;; RUNNING names the heap this organism boots from, and when it was saved:
   ;; a shell that asked for a save waits for exactly that answer.
   (json-object "text" (saved-images-text)
+               "images" (saved-images-json)
+               :opt "pending" (restore-pointer)
                :opt "running" (getf nlk::*saved-image* :name)
                :opt "running_saved" (getf nlk::*saved-image* :saved)))
 

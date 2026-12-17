@@ -74,6 +74,8 @@ head, saying how much was left out.")
   ;; request was already dispatched (repeat initialize is refused once seen).
   (initialized nil)
   (other-request-seen nil)
+  ;; Whether the client advertised elicitation.form during initialize.
+  (client-elicitation-form nil)
   ;; Cached /api/gateway/models rows (invalidated on model_changed and reattach)
   ;; so ACP-USAGE-UPDATE does not re-fetch the model catalog every turn.
   (models-cache nil)
@@ -142,6 +144,12 @@ head, saying how much was left out.")
   (idempotency (make-hash-table :test #'equal) :read-only t)
   ;; Question id -> the session/request_permission id it went out as.
   (questions (make-hash-table :test #'equal) :read-only t)
+  ;; Pending interactive elicitation request id -> (SEM . BOX).
+  (elicitations (make-hash-table :test #'equal) :read-only t)
+  ;; Running background exec id -> command string (for v2 state_update.background).
+  (terminals (make-hash-table :test #'equal) :read-only t)
+  ;; Standing notice key -> last text emitted so unchanged notices are not repeated.
+  (seen-notices (make-hash-table :test #'equal) :read-only t)
   ;; The calls opened and not yet closed: call id -> (TOOL-NAME . ARGUMENTS),
   ;; what the call's result is classified by, and what a turn's end fails.
   (calls (make-hash-table :test #'equal) :read-only t)
@@ -372,13 +380,20 @@ stands -- an editor's own new thread is its fresh start. Typed, they still run."
 (defun acp-slash-catalog (agent)
   "The slash commands the organism runs for a client, as ACP available
 commands, every one of them."
-  (let ((catalog (ignore-errors (acp-http agent :get "/api/gateway/slash"))))
-    (map 'list
-         (lambda (entry)
-           (json-object "name" (string-left-trim "/" (json-value entry :string "name"))
-                        "description" (or (json-value entry :string "description") "")))
-         (remove-if-not (lambda (entry) (json-value entry :text "name"))
-                        (or (json-value catalog :array "commands") #())))))
+  (let* ((catalog (ignore-errors (acp-http agent :get "/api/gateway/slash")))
+         (items (map 'list
+                     (lambda (entry)
+                       (json-object "name" (string-left-trim "/" (json-value entry :string "name"))
+                                    "description" (or (json-value entry :string "description") "")))
+                     (remove-if-not (lambda (entry) (json-value entry :text "name"))
+                                    (or (json-value catalog :array "commands") #())))))
+    ;; Expose `compact' alongside `evict' (its builtin alias) so ACP clients
+    ;; that detect compaction support by command name wire it automatically.
+    (if (and (find "evict" items :key (lambda (c) (gethash "name" c)) :test #'string=)
+             (not (find "compact" items :key (lambda (c) (gethash "name" c)) :test #'string=)))
+        (append items (list (json-object "name" "compact"
+                                         "description" "Drop the oldest turns from the provider context")))
+        items)))
 
 (defun acp-available-commands (agent)
   "The slash commands a client offers its person, shaped for AGENT's protocol."
@@ -846,6 +861,21 @@ its result, and a client would show it running for good."
       ((equal kind "turn.usage")
        (unless history
          (acp-count-usage agent session turn payload)))
+      ((equal kind "session.context.evicted")
+       (unless history
+         (let ((evicted (or (json-value payload :integer "evicted-turn-count") 0))
+               (pct (or (json-value payload :integer "realized-percent") 0))
+               (retained (or (json-value payload :integer "retained-message-count") 0))
+               (cid (or (json-value fact :string "event" "event_id")
+                        (nlk:make-durable-id "evict"))))
+           (acp-update agent session
+                       (json-object "sessionUpdate" "compaction_update"
+                                    "compactionId" cid
+                                    "status" "completed"
+                                    "summary" (vector (acp-text-block
+                                                       (format nil "Evicted ~d turn~:p (~d% of history context); ~d message~:p retained."
+                                                               evicted pct retained)))))
+           (acp-usage-update agent session))))
       ((member kind '("turn.completed" "turn.failed" "turn.cancelled") :test #'equal)
        (bt2:with-lock-held (agent.lock)
          (setf session.said "" session.thought ""
@@ -1084,38 +1114,104 @@ to SESSION's pending prompt entries."
             (t "reject_once")))))
 
 (defun acp-cancel-open-questions (agent session)
-  "Cancel every open permission request belonging to SESSION via $/cancel_request."
-  (let ((ids (bt2:with-lock-held (agent.lock)
-               (prog1 (loop for qid in (alexandria:hash-table-keys session.questions)
-                            for id = (gethash qid session.questions)
-                            do (remhash qid session.questions)
-                               (remhash id agent.asked)
-                            collect id)))))
+  "Cancel every open permission or elicitation request belonging to SESSION
+via $/cancel_request and unblock any slash worker awaiting elicitation."
+  (let ((ids '())
+        (elicitations '()))
+    (bt2:with-lock-held (agent.lock)
+      (dolist (qid (alexandria:hash-table-keys session.questions))
+        (let ((id (gethash qid session.questions)))
+          (remhash qid session.questions)
+          (remhash id agent.asked)
+          (push id ids)))
+      (dolist (id (alexandria:hash-table-keys session.elicitations))
+        (let ((pair (gethash id session.elicitations)))
+          (remhash id session.elicitations)
+          (remhash id agent.asked)
+          (push id ids)
+          (push pair elicitations))))
     (dolist (id ids)
-      (acp-notify agent "$/cancel_request" (json-object "requestId" id)))))
+      (acp-notify agent "$/cancel_request" (json-object "requestId" id)))
+    (dolist (pair elicitations)
+      (bt2:signal-semaphore (car pair)))))
 
 (defun acp-v2-state-update (agent session state &key stop-reason error usage)
   "Emit a v2 state_update notification for SESSION and record SESSION.V2-STATE."
-  (bt2:with-lock-held (agent.lock)
-    (setf session.v2-state state))
-  (acp-update agent session
-              (json-object "sessionUpdate" "state_update"
-                           "state" state
-                           :opt "stopReason" stop-reason
-                           :opt "error" error
-                           :opt "usage" usage)))
+  (let ((background (bt2:with-lock-held (agent.lock)
+                      (setf session.v2-state state)
+                      (loop for tid being the hash-keys of session.terminals
+                            collect (json-object "type" "terminal" "terminalId" tid)))))
+    (acp-update agent session
+                (json-object "sessionUpdate" "state_update"
+                             "state" state
+                             :opt "stopReason" stop-reason
+                             :opt "error" error
+                             :opt "usage" usage
+                             :when background "background" (coerce background 'vector)))))
 
 (defun acp-v2-maybe-resume-running (agent session)
-  "After permission questions clear in v2, transition back from requires_action
-to running when foreground work is still active."
+  "After permission or elicitation requests clear in v2, transition back from
+requires_action to running when foreground work is still active."
   (when (eq :v2 (acp-protocol-key agent))
     (let ((resume-p (bt2:with-lock-held (agent.lock)
                       (and (equal session.v2-state "requires_action")
                            (zerop (hash-table-count session.questions))
-                           (some (lambda (entry) (member entry.state '(:running :submitting)))
+                           (zerop (hash-table-count session.elicitations))
+                           (some (lambda (entry) (member entry.state '(:running :submitting :slash)))
                                  session.prompts)))))
       (when resume-p
         (acp-v2-state-update agent session "running")))))
+
+(defun acp-emit-notice (agent session severity title description)
+  "Emit an ACP session notice update on SESSION."
+  (when (and (stringp title) (plusp (length title)))
+    (acp-update agent session
+                (json-object "sessionUpdate" "notice"
+                             "severity" severity
+                             "title" title
+                             :opt "description" (and (stringp description)
+                                                     (plusp (length description))
+                                                     description)))))
+
+(defun acp-notice-severity (level)
+  (cond ((equal level "error") "error")
+        ((equal level "warning") "warning")
+        (t "info")))
+
+(defun acp-on-background-process (agent session payload)
+  "Translate session_background_process_updated into v2 terminal_update and
+state_update.background snapshots."
+  (when (eq :v2 (acp-protocol-key agent))
+    (let* ((proc (json-value payload :object "process"))
+           (shell-id (and proc (gethash "shell_session_id" proc)))
+           (status (and proc (json-value proc :string "status")))
+           (command (and proc (json-value proc :text "command")))
+           (exit-code (and proc (or (json-value proc :integer "exit_code")
+                                    (json-value proc :integer "shell_exit"))))
+           (backgrounded (and proc (gethash "backgrounded" proc))))
+      (when shell-id
+        (let* ((tid (format nil "exec-~a" shell-id))
+               (exited (equal status "exited"))
+               (active (and (equal status "running") backgrounded))
+               (changed nil)
+               (cur-state nil))
+          (acp-update agent session
+                      (json-object "sessionUpdate" "terminal_update"
+                                   "terminalId" tid
+                                   :opt "command" command
+                                   :when exited "exitStatus"
+                                   (json-object :opt "exitCode" exit-code)))
+          (bt2:with-lock-held (agent.lock)
+            (let ((was (gethash tid session.terminals)))
+              (cond ((and active (not was))
+                     (setf (gethash tid session.terminals) (or command tid)
+                           changed t))
+                    ((and (not active) was)
+                     (remhash tid session.terminals)
+                     (setf changed t)))
+              (setf cur-state session.v2-state)))
+          (when changed
+            (acp-v2-state-update agent session cur-state)))))))
 
 (defun acp-on-questions (agent session payload)
   "The organism's open questions: each new one of SESSION's goes to the
@@ -1143,7 +1239,7 @@ is withdrawn."
                                     choices))
                       (req-params (acp-wire-permission-request version session qid title detail options))
                       (req-id (acp-request agent "session/request_permission" req-params
-                                           (list session qid choices))))
+                                           (list :permission session qid choices))))
                  (bt2:with-lock-held (agent.lock)
                    (setf (gethash qid session.questions) req-id))))
     (let ((withdrawn (bt2:with-lock-held (agent.lock)
@@ -1192,6 +1288,34 @@ is withdrawn."
       ;; A cell started or stopped and its commands came or went.
       ((equal type "commands_changed")
        (acp-commands-update agent session))
+      ;; Background execs tracked for v2 terminal_update and state_update.background.
+      ((equal type "session_background_process_updated")
+       (when (equal session.id (json-value payload :string "session_id"))
+         (acp-on-background-process agent session payload)))
+      ;; Organism alerts and updates surfaced as ACP session notices.
+      ((equal type "organism.notice")
+       (let ((text (json-value payload :text "text"))
+             (key (json-value payload :text "key"))
+             (level (json-value payload :string "level")))
+         (when text
+           (acp-emit-notice agent session (acp-notice-severity level)
+                            (or key "Nodecode") text))))
+      ((equal type "organism.notices")
+       (loop for notice across (or (json-value payload :array "notices") #())
+             for key = (or (json-value notice :text "key") "")
+             for text = (json-value notice :text "text")
+             for level = (json-value notice :string "level")
+             when (and text (member level '("warning" "error") :test #'equal))
+               do (unless (equal text (gethash key session.seen-notices))
+                    (setf (gethash key session.seen-notices) text)
+                    (acp-emit-notice agent session (acp-notice-severity level)
+                                     (if (plusp (length key)) key "Nodecode") text))))
+      ((equal type "organism.upgraded")
+       (let ((line (json-value payload :text "line"))
+             (ver (json-value payload :text "version")))
+         (acp-emit-notice agent session "info"
+                          (format nil "Nodecode upgraded~@[ to ~a~]" ver)
+                          (or line ""))))
       ;; The session's history moved under it (a checkpoint move elsewhere):
       ;; its whole replay again, read for its cursor -- what the client
       ;; already shows stays.
@@ -1285,10 +1409,24 @@ A refusal is said on stderr: the session is let go all the same."
         (format *error-output* "nodecode acp: the MCP servers of ~a were not dropped: ~a~%"
                 session.id condition)))))
 
+(defun acp-nodecode-meta ()
+  "Extension capability metadata advertised on initialize._meta."
+  (json-object
+   "nodecode" (json-object
+               "version" 1
+               "extensions" #("cells" "generations" "snapshots" "organism"
+                              "profiles" "index" "routing" "keys" "config" "slash"))))
+
 (defun acp-initialize (agent params)
-  (let ((version (acp-negotiate-version agent params)))
+  (let* ((version (acp-negotiate-version agent params))
+         (v2-elicit (json-value params :object "capabilities" "elicitation"))
+         (v1-elicit (json-value params :object "clientCapabilities" "elicitation")))
     (setf agent.protocol-version version
-          agent.initialized t)
+          agent.initialized t
+          agent.client-elicitation-form
+          (and (or (and v2-elicit (not (member (gethash "form" v2-elicit) '(nil :null))))
+                   (and v1-elicit (not (member (gethash "form" v1-elicit) '(nil :null)))))
+               t))
     (acp-wire-initialize (acp-protocol-key agent) agent params)))
 
 (defun acp-new-session (agent params)
@@ -1541,9 +1679,142 @@ run a slash command when LINE names one. => :DEFERRED."
         (acp-refuse -32603 "the prompt could not be sent: ~a" condition)))
     :deferred))
 
+(defun acp-elicit-form (agent session message schema)
+  "Ask the client for structured form input via ACP elicitation/create (v2) or
+session/elicitation (v1). Returns (VALUES ACTION CONTENT) where ACTION is
+\"accept\", \"decline\", \"cancel\", or NIL on disconnect/cancel."
+  (let* ((sem (bt2:make-semaphore :name "acp-elicitation"))
+         (box (cons nil nil))
+         (v2-p (eq :v2 (acp-protocol-key agent)))
+         (method (if v2-p "elicitation/create" "session/elicitation"))
+         (req-params (json-object "sessionId" session.id
+                                  "mode" "form"
+                                  "message" message
+                                  "requestedSchema" schema)))
+    (when v2-p
+      (acp-v2-state-update agent session "requires_action"))
+    (let ((req-id (acp-request agent method req-params (list :elicitation session sem box))))
+      (bt2:with-lock-held (agent.lock)
+        (setf (gethash req-id session.elicitations) (cons sem box)))
+      (bt2:wait-on-semaphore sem)
+      (bt2:with-lock-held (agent.lock)
+        (remhash req-id session.elicitations)
+        (remhash req-id agent.asked))
+      (acp-v2-maybe-resume-running agent session)
+      (let* ((reply (car box))
+             (result (and (hash-table-p reply) (json-value reply :object "result")))
+             (action (and result (json-value result :string "action")))
+             (content (and result (json-value result :object "content"))))
+        (values action content)))))
+
+(defun acp-dialog-actionable-rows (dialog)
+  "Flatten interactive rows from a gateway LIST-DIALOG JSON object."
+  (let ((rows '()))
+    (loop for row across (or (json-value dialog :array "rows") #())
+          unless (gethash "heading" row)
+            do (let ((run-enter (json-value row :text "run" "enter"))
+                     (run-space (json-value row :text "run" "space"))
+                     (ask (json-value row :object "ask"))
+                     (options (json-value row :array "options")))
+                 (cond ((or run-enter run-space ask)
+                        (push (list :label (or (json-value row :text "label") "")
+                                    :detail (json-value row :text "detail")
+                                    :mark (json-value row :text "mark")
+                                    :run (or run-enter run-space)
+                                    :ask ask)
+                              rows))
+                       ((and (vectorp options) (plusp (length options)))
+                        (loop for opt across options
+                              for opt-run = (or (json-value opt :text "run" "enter")
+                                                (json-value opt :text "run" "space"))
+                              when opt-run
+                                do (push (list :label (format nil "~a · ~a"
+                                                              (or (json-value row :text "label") "")
+                                                              (or (json-value opt :text "label") ""))
+                                               :detail (or (json-value opt :text "detail")
+                                                           (json-value row :text "detail"))
+                                               :mark (json-value opt :text "mark")
+                                               :run opt-run
+                                               :ask nil)
+                                         rows))))))
+    (nreverse rows)))
+
+(defun acp-run-slash-interactive (agent session entry line)
+  "Execute slash LINE on SESSION, stepping through returned LIST-DIALOGs via
+ACP form elicitation when the client supports it. => final response text."
+  (let ((current-line line)
+        (final-text ""))
+    (loop repeat 6
+          for answer = (acp-http agent :post "/api/gateway/slash"
+                                 (json-object "line" current-line "session_id" session.id))
+          for text = (or (json-value answer :string "text") "")
+          for dialog = (json-value answer :object "dialog")
+          for rows = (and dialog agent.client-elicitation-form (acp-dialog-actionable-rows dialog))
+          do (setf final-text text)
+             (when (or entry.cancelled (null rows))
+               (return final-text))
+             (let* ((title (or (json-value dialog :text "title") "Select an option"))
+                    (summary (json-value dialog :text "summary"))
+                    (prompt-msg (if summary (format nil "~a — ~a" title summary) title))
+                    (one-of (coerce
+                             (loop for row in rows
+                                   for idx from 0
+                                   for label = (getf row :label)
+                                   for mark = (getf row :mark)
+                                   for detail = (getf row :detail)
+                                   for display = (if (and mark (plusp (length mark)))
+                                                     (format nil "~a ~a" mark label)
+                                                     label)
+                                   collect (json-object "const" (princ-to-string idx)
+                                                        "title" display
+                                                        :opt "description" detail))
+                             'vector))
+                    (schema (json-object "type" "object"
+                                         "properties" (json-object
+                                                       "choice" (json-object "type" "string"
+                                                                             "title" title
+                                                                             "oneOf" one-of))
+                                         "required" #("choice"))))
+               (multiple-value-bind (action content)
+                   (acp-elicit-form agent session prompt-msg schema)
+                 (unless (equal action "accept")
+                   (return final-text))
+                 (let* ((raw-idx (and content (json-value content :string "choice")))
+                        (idx (and raw-idx (ignore-errors (parse-integer raw-idx))))
+                        (picked (and idx (<= 0 idx) (< idx (length rows)) (nth idx rows))))
+                   (unless picked
+                     (return final-text))
+                   (let ((ask (getf picked :ask))
+                         (run (getf picked :run)))
+                     (cond
+                       (ask
+                        (let* ((ask-label (or (json-value ask :text "label") (getf picked :label)))
+                               (ask-placeholder (json-value ask :text "placeholder"))
+                               (ask-cmd (json-value ask :text "line"))
+                               (ask-schema (json-object
+                                            "type" "object"
+                                            "properties" (json-object
+                                                          "value" (json-object
+                                                                   "type" "string"
+                                                                   "title" ask-label
+                                                                   :opt "description" ask-placeholder))
+                                            "required" #("value"))))
+                          (unless ask-cmd (return final-text))
+                          (multiple-value-bind (ask-action ask-content)
+                              (acp-elicit-form agent session ask-label ask-schema)
+                            (unless (equal ask-action "accept")
+                              (return final-text))
+                            (let ((val (and ask-content (json-value ask-content :text "value"))))
+                              (unless val (return final-text))
+                              (setf current-line (format nil "~a ~a" ask-cmd val))))))
+                       (run
+                        (setf current-line run))
+                       (t (return final-text))))))))
+    final-text))
+
 (defun acp-slash (agent id session line &key message-id idempotency-key)
-  "Run LINE, a slash command, in SESSION as a channel runs it, its answer
-the turn's text."
+  "Run LINE, a slash command, in SESSION as a channel runs it, stepping through
+returned dialogs via ACP elicitation when the client supports form elicitation."
   (let ((entry (make-acp-prompt-entry :id id
                                       :turn :slash
                                       :state :slash
@@ -1556,9 +1827,7 @@ the turn's text."
       (acp-v2-insert-prompt agent session entry))
     (spawn "acp-slash"
       (handler-case
-          (let* ((answer (acp-http agent :post "/api/gateway/slash"
-                                   (json-object "line" line "session_id" session.id)))
-                 (text (or (json-value answer :string "text") ""))
+          (let* ((text (acp-run-slash-interactive agent session entry line))
                  (kept (bt2:with-lock-held (agent.lock)
                          (when (member entry session.prompts :test #'eq)
                            (setf session.prompts (delete entry session.prompts :test #'eq :count 1))
@@ -1595,6 +1864,8 @@ the turn's text."
         (ignore-errors (send-withdraw-prompt session.ws session.id command)))
       (dolist (turn turns)
         (ignore-errors (send-cancel-turn session.ws session.id turn))))
+    (when had-any
+      (acp-cancel-open-questions agent session))
     had-any))
 
 (defun acp-cancel-request (agent request-id)
@@ -1621,6 +1892,8 @@ matching in-flight prompt or withdraw a queued one."
                    agent.sessions)))
       (when cancel-slash
         (acp-respond-error agent cancel-slash -32800 "request cancelled"))
+      (when session
+        (acp-cancel-open-questions agent session))
       (when (and session session.ws)
         (when target-command
           (ignore-errors (send-withdraw-prompt session.ws session.id target-command)))
@@ -1666,28 +1939,37 @@ unrecognised permission outcome: prefer reject_once, then reject_always."
       (find "reject_always" choices :key #'acp-choice-kind :test #'equal)))
 
 (defun acp-answered (agent message)
-  "The client's answer MESSAGE to a request of ours: a valid offered choice
-goes to the organism; cancelled, unoffered, or unknown outcomes fall back to
-the offered rejection choice so nothing is ever approved by accident."
+  "The client's answer MESSAGE to a request of ours: routes permission answers
+to the organism and wakes awaiting slash elicitations."
   (let* ((id (gethash "id" message))
          (context (bt2:with-lock-held (agent.lock)
                     (prog1 (gethash id agent.asked) (remhash id agent.asked)))))
     (when (consp context)
-      (destructuring-bind (session qid choices) context
-        (bt2:with-lock-held (agent.lock)
-          (remhash qid session.questions))
-        (acp-v2-maybe-resume-running agent session)
-        (let* ((selected (and (equal "selected" (json-value message :string "result" "outcome" "outcome"))
-                              (json-value message :text "result" "outcome" "optionId")))
-               (choice (if (and selected (member selected choices :test #'equal))
-                           selected
-                           (acp-reject-choice choices))))
-          (when (and choice session.ws)
-            (ignore-errors
-             (send-gateway-command session.ws :answer-question
-                                   (json-object "session_id" session.id
-                                                "question_id" qid
-                                                "answer" choice)))))))))
+      (case (first context)
+        (:elicitation
+         (destructuring-bind (_ session sem box) context
+           (declare (ignore _))
+           (bt2:with-lock-held (agent.lock)
+             (remhash id session.elicitations))
+           (setf (car box) message)
+           (bt2:signal-semaphore sem)))
+        (:permission
+         (destructuring-bind (_ session qid choices) context
+           (declare (ignore _))
+           (bt2:with-lock-held (agent.lock)
+             (remhash qid session.questions))
+           (acp-v2-maybe-resume-running agent session)
+           (let* ((selected (and (equal "selected" (json-value message :string "result" "outcome" "outcome"))
+                                 (json-value message :text "result" "outcome" "optionId")))
+                  (choice (if (and selected (member selected choices :test #'equal))
+                              selected
+                              (acp-reject-choice choices))))
+             (when (and choice session.ws)
+               (ignore-errors
+                (send-gateway-command session.ws :answer-question
+                                      (json-object "session_id" session.id
+                                                   "question_id" qid
+                                                   "answer" choice)))))))))))
 
 ;;; --- protocol adapters ------------------------------------------------------
 ;;; Wire format differences between protocol versions live behind these CLOS
@@ -1768,7 +2050,8 @@ the offered rejection choice so nothing is ever approved by accident."
                                                            "close" (json-object)))
    "authMethods" #()
    "agentInfo" (json-object "name" "nodecode" "title" "Nodecode"
-                            "version" (or (ignore-errors (effective-version)) *user-agent-version*))))
+                            "version" (or (ignore-errors (effective-version)) *user-agent-version*))
+   "_meta" (acp-nodecode-meta)))
 
 (defmethod acp-wire-config-options ((version (eql :v1)) agent session)
   (multiple-value-bind (provider model groups order efforts effort)
@@ -1978,7 +2261,8 @@ answer the held session/prompt RPC id with {messageId}."
                                                  "http" (json-object))
                               "fork" (json-object)
                               "delete" (json-object)))
-   "authMethods" #()))
+   "authMethods" #()
+   "_meta" (acp-nodecode-meta)))
 
 (defmethod acp-wire-config-options ((version (eql :v2)) agent session)
   (multiple-value-bind (provider model groups order efforts effort)
@@ -2018,11 +2302,10 @@ answer the held session/prompt RPC id with {messageId}."
 (defmethod acp-wire-session-setup-result ((version (eql :v2)) agent session &key session-id)
   (let* ((config (acp-session-config agent session))
          (commands (acp-available-commands agent)))
-    (setf session.told-commands (encode-json-object (json-object "c" commands)))
     (values (json-object :opt "sessionId" session-id
                          "configOptions" config
                          "availableCommands" commands)
-            nil)))
+            (lambda () (acp-commands-update agent session)))))
 
 (defmethod acp-wire-diff-blocks ((version (eql :v2)) files &key binary)
   (append
@@ -2163,9 +2446,9 @@ answer the held session/prompt RPC id with {messageId}."
       (acp-v2-state-update agent session session.v2-state)
       (let* ((config (acp-session-config agent session))
              (commands (acp-available-commands agent)))
-        (setf session.told-commands (encode-json-object (json-object "c" commands)))
         (acp-respond agent opening (json-object "configOptions" config
-                                                "availableCommands" commands)))
+                                                "availableCommands" commands))
+        (acp-commands-update agent session))
       (when session.begun (acp-usage-update agent session)))))
 
 (defmethod acp-wire-close-pending ((version (eql :v2)) agent session entries)
@@ -2187,6 +2470,235 @@ answer the held session/prompt RPC id with {messageId}."
     ((equal method "session/prompt") (lambda (agent id params) (acp-prompt agent id params)))
     ((equal method "session/set_config_option")
      (lambda (agent id params) (declare (ignore id)) (acp-set-config-option agent params)))))
+
+;;; --- _nodecode/* ACP extension methods --------------------------------------
+;;; Vendor-namespaced JSON-RPC 2.0 extension methods backed directly by the
+;;; organism's gateway HTTP control routes. Available as soon as initialize
+;;; succeeds (no session required) so clients like T3 Code can power native
+;;; cells/marketplace, generations, snapshots, doctor, routing, profile, soul,
+;;; and config surfaces over ACP.
+
+(defun acp-ext-string (params key &key required)
+  (let ((val (json-value params :text key)))
+    (when (and required (null val))
+      (acp-refuse -32602 "~a is required" key))
+    val))
+
+(defun acp-ext-integer (params key &key required)
+  (let ((val (json-value params :integer key)))
+    (when (and required (null val))
+      (acp-refuse -32602 "~a must be an integer" key))
+    val))
+
+(defun acp-ext-query (path &rest pairs)
+  "Append URL-encoded query PAIRS (key val ...) whose val is non-NIL to PATH."
+  (let ((parts (loop for (k v) on pairs by #'cddr
+                     when v collect (format nil "~a=~a" k (quri:url-encode (princ-to-string v))))))
+    (if parts
+        (format nil "~a?~{~a~^&~}" path parts)
+        path)))
+
+(defun acp-ext-cells-toggle (agent params)
+  (let ((name (acp-ext-string params "name" :required t))
+        (commit (acp-ext-string params "commit"))
+        (seconds (acp-ext-integer params "seconds")))
+    (multiple-value-bind (on present) (gethash "on" params)
+      (unless present
+        (acp-refuse -32602 "on (boolean) is required"))
+      (multiple-value-bind (move move-present) (gethash "move" params)
+        (acp-http agent :post "/api/gateway/cells"
+                  (json-object "name" name
+                               "on" (and on t)
+                               :opt "commit" commit
+                               :when move-present "move" (and move t)
+                               :opt "seconds" seconds))))))
+
+(defun acp-ext-organism-status (agent params)
+  (declare (ignore params))
+  (json-object "service" (ignore-errors (acp-http agent :get "/api/gateway/service"))
+               "health" (or (ignore-errors (acp-http agent :get "/api/gateway/health")) #())
+               "cells" (ignore-errors (acp-http agent :get "/api/gateway/cells"))))
+
+(defun acp-ext-routing-get (agent params)
+  (declare (ignore params))
+  (json-object "model" (ignore-errors (acp-http agent :get "/api/gateway/model"))
+               "models" (ignore-errors (acp-http agent :get "/api/gateway/models"))
+               "auxiliary" (ignore-errors (acp-http agent :get "/api/gateway/auxiliary-model"))
+               "decider" (ignore-errors (acp-http agent :get "/api/gateway/decider-model"))
+               "failover" (ignore-errors (acp-http agent :get "/api/gateway/failover"))
+               "lanes" (ignore-errors (acp-http agent :get "/api/gateway/lanes"))))
+
+(defun acp-ext-safe-name (value label)
+  "Refuse names containing whitespace or control characters for slash verbs."
+  (unless (and (stringp value) (plusp (length value))
+               (notany (lambda (c) (or (char<= c #\Space) (char= c #\Rubout))) value))
+    (acp-refuse -32602 "~a must be a single token with no whitespace" label))
+  value)
+
+(defun acp-extension-handler (method)
+  "Return a handler (LAMBDA (AGENT PARAMS)) for a `_nodecode/*' extension METHOD, or NIL."
+  (when (uiop:string-prefix-p "_nodecode/" method)
+    (cond
+      ;; Cells & Marketplace
+      ((equal method "_nodecode/cells/list")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/cells")))
+      ((equal method "_nodecode/cells/hub")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/cells/hub")))
+      ((equal method "_nodecode/cells/toggle") #'acp-ext-cells-toggle)
+      ((equal method "_nodecode/cells/reload")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/cells"
+                   (json-object "name" (acp-ext-string params "name" :required t)))))
+      ;; Generations & Evolution
+      ((equal method "_nodecode/generations/list")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/generations")))
+      ((equal method "_nodecode/generations/plan")
+       (lambda (agent params)
+         (acp-http agent :get (acp-ext-query "/api/gateway/generations/plan"
+                                             "to" (acp-ext-integer params "to" :required t)))))
+      ((equal method "_nodecode/generations/edits")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/generations/edits"
+                   (json-object "name" (acp-ext-string params "name" :required t)
+                                "action" (acp-ext-string params "action" :required t)))))
+      ((equal method "_nodecode/generations/rollback")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/generations/rollback"
+                   (json-object "number" (acp-ext-integer params "number" :required t)))))
+      ;; Snapshots (Heap Images)
+      ((equal method "_nodecode/snapshots/list")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/images")))
+      ((equal method "_nodecode/snapshots/save")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/images/save"
+                   (json-object "name" (acp-ext-string params "name" :required t)))))
+      ((equal method "_nodecode/snapshots/switch")
+       (lambda (agent params)
+         (let ((name (json-value params :text "name")))
+           (acp-http agent :post "/api/gateway/images/switch"
+                     (json-object "name" (or name :null))))))
+      ((equal method "_nodecode/snapshots/rename")
+       (lambda (agent params)
+         (let ((from (acp-ext-safe-name (acp-ext-string params "from" :required t) "from"))
+               (to (acp-ext-safe-name (acp-ext-string params "to" :required t) "to")))
+           (acp-http agent :post "/api/gateway/slash"
+                     (json-object "line" (format nil "/snapshots rename ~a ~a" from to))))))
+      ((equal method "_nodecode/snapshots/delete")
+       (lambda (agent params)
+         (let ((name (acp-ext-safe-name (acp-ext-string params "name" :required t) "name")))
+           (acp-http agent :post "/api/gateway/slash"
+                     (json-object "line" (format nil "/snapshots delete ~a" name))))))
+      ;; Organism, Doctor, Service, Logs, Usage, Activity
+      ((equal method "_nodecode/organism/status") #'acp-ext-organism-status)
+      ((equal method "_nodecode/organism/doctor")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :post "/api/gateway/doctor")))
+      ((equal method "_nodecode/organism/restart")
+       (lambda (agent params)
+         (let ((when-arg (acp-ext-string params "when")))
+           (acp-http agent :post "/api/gateway/restart"
+                     (when when-arg (json-object "when" when-arg))))))
+      ((equal method "_nodecode/organism/logs")
+       (lambda (agent params)
+         (acp-http agent :get (acp-ext-query "/api/gateway/logs"
+                                             "lines" (acp-ext-integer params "lines")
+                                             "after" (acp-ext-string params "after")))))
+      ((equal method "_nodecode/organism/usage")
+       (lambda (agent params)
+         (acp-http agent :get (acp-ext-query "/api/gateway/usage"
+                                             "range" (acp-ext-string params "range")))))
+      ((equal method "_nodecode/organism/activity")
+       (lambda (agent params)
+         (acp-http agent :get (acp-ext-query "/api/gateway/activity"
+                                             "range" (acp-ext-string params "range")))))
+      ;; Profiles & Soul
+      ((equal method "_nodecode/profiles/list")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/profiles")))
+      ((equal method "_nodecode/profiles/create")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/profiles" params)))
+      ((equal method "_nodecode/profiles/delete")
+       (lambda (agent params)
+         (acp-http agent :delete (acp-ext-query "/api/gateway/profiles"
+                                                "name" (acp-ext-string params "name" :required t)))))
+      ((equal method "_nodecode/profiles/use")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/profiles/use"
+                   (json-object "name" (acp-ext-string params "name" :required t)))))
+      ((equal method "_nodecode/profiles/soul/get")
+       (lambda (agent params)
+         (acp-http agent :get (acp-ext-query "/api/gateway/profiles/soul"
+                                             "name" (acp-ext-string params "name")))))
+      ((equal method "_nodecode/profiles/soul/set")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/profiles/soul"
+                   (json-object :opt "name" (acp-ext-string params "name")
+                                "content" (or (json-value params :string "content") "")))))
+      ;; Memory & Skills Index
+      ((equal method "_nodecode/index/list")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/index")))
+      ((equal method "_nodecode/index/get")
+       (lambda (agent params)
+         (acp-http agent :get (acp-ext-query "/api/gateway/index"
+                                             "name" (acp-ext-string params "name" :required t)))))
+      ((equal method "_nodecode/index/save")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/index"
+                   (json-object "op" "save"
+                                "name" (acp-ext-string params "name" :required t)
+                                "text" (acp-ext-string params "text" :required t)))))
+      ((equal method "_nodecode/index/forget")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/index"
+                   (json-object "op" "forget"
+                                "name" (acp-ext-string params "name" :required t)))))
+      ;; Routing, Models, Failover
+      ((equal method "_nodecode/routing/get") #'acp-ext-routing-get)
+      ((equal method "_nodecode/routing/set_model")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/model" params)))
+      ((equal method "_nodecode/routing/set_auxiliary")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/auxiliary-model" params)))
+      ((equal method "_nodecode/routing/set_decider")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/decider-model" params)))
+      ((equal method "_nodecode/routing/set_failover")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/failover" params)))
+      ((equal method "_nodecode/routing/test_failover")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :post "/api/gateway/failover/test")))
+      ;; Provider API Keys
+      ((equal method "_nodecode/keys/list")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/keys")))
+      ((equal method "_nodecode/keys/set")
+       (lambda (agent params)
+         (let ((provider (acp-ext-string params "provider" :required t))
+               (key (acp-ext-string params "key" :required t))
+               (vars (json-value params :object "vars")))
+           (acp-http agent :post "/api/gateway/keys"
+                     (json-object "provider" provider "key" key :opt "vars" vars)))))
+      ((equal method "_nodecode/keys/remove")
+       (lambda (agent params)
+         (acp-http agent :post "/api/gateway/keys"
+                   (json-object "provider" (acp-ext-string params "provider" :required t)
+                                "key" :null))))
+      ((equal method "_nodecode/keys/check")
+       (lambda (agent params)
+         (let ((provider (acp-ext-string params "provider" :required t))
+               (key (acp-ext-string params "key" :required t))
+               (vars (json-value params :object "vars")))
+           (acp-http agent :post "/api/gateway/keys"
+                     (json-object "provider" provider "key" key "check" t :opt "vars" vars)))))
+      ;; Config / Settings
+      ((equal method "_nodecode/config/get")
+       (lambda (agent params) (declare (ignore params)) (acp-http agent :get "/api/gateway/config")))
+      ((equal method "_nodecode/config/set")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/config" params)))
+      ((equal method "_nodecode/config/probe")
+       (lambda (agent params) (acp-http agent :post "/api/gateway/config/probe" params)))
+      ;; Structured Slash (returns {text, dialog?, effects?} intact)
+      ((equal method "_nodecode/slash/run")
+       (lambda (agent params)
+         (let ((line (acp-ext-string params "line" :required t))
+               (sid (acp-ext-string params "session_id"))
+               (draft (json-value params :string "draft")))
+           (acp-http agent :post "/api/gateway/slash"
+                     (json-object "line" line :opt "session_id" sid :opt "draft" draft))))))))
 
 ;;; --- dispatch ---------------------------------------------------------------
 
@@ -2221,9 +2733,11 @@ or an answer to a request of ours."
                     (acp-refuse -32600 "~a came before initialize: initialize the connection first" method))
                    (t
                     (setf agent.other-request-seen t)
-                    (if-let (handler (acp-wire-method-handler (acp-protocol-key agent) method))
-                      (funcall handler agent id params)
-                      (acp-refuse -32601 "~a is not a method this agent has" method))))
+                    (let ((ext (acp-extension-handler method))
+                          (handler (acp-wire-method-handler (acp-protocol-key agent) method)))
+                      (cond (ext (funcall ext agent params))
+                            (handler (funcall handler agent id params))
+                            (t (acp-refuse -32601 "~a is not a method this agent has" method))))))
                (unless (eq result :deferred)
                  (acp-respond agent id result)
                  (when after (funcall after))))

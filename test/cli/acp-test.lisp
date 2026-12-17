@@ -892,3 +892,121 @@ has; PID, when given, the process it says it is. BODY's end closes its stdin."
                                          "prompt" (vector (nlk:json-object "type" "text" "text" "only once")))))
         (let ((retry-mid (await (:timeout 10) (nlk:json-value (acp-answer (messages) 3) :string "result" "messageId"))))
           (is (equal orig-mid retry-mid) "idempotencyKey returns original messageId across connections"))))))
+
+(deftest acp-v2-emits-available-commands-update-and-compact ()
+  (with-temp-gateway (port)
+    (with-acp (port send messages outcome)
+      (send (acp-call 1 "initialize"
+                      (nlk:json-object "protocolVersion" 2
+                                       "info" (nlk:json-object "name" "t3-code" "version" "0.1")
+                                       "capabilities" (nlk:json-object))))
+      (let ((init (await (:timeout 10) (acp-answer (messages) 1))))
+        (is (eql 1 (nlk:json-value init :integer "result" "_meta" "nodecode" "version")) "initialize advertises nodecode _meta")
+        (is (vectorp (nlk:json-value init :array "result" "_meta" "nodecode" "extensions")) "initialize advertises extension families"))
+      (send (acp-call 2 "session/new"
+                      (nlk:json-object "cwd" (namestring (fixture-workspace)) "mcpServers" #())))
+      (is (await (:timeout 10) (acp-answer (messages) 2)) "session/new answered")
+      (let ((upd (await (:timeout 10) (first (acp-updates (messages) "available_commands_update")))))
+        (is-present upd "v2 emits available_commands_update notification after session/new"
+          (let* ((cmds (nlk:json-value upd :array "availableCommands"))
+                 (names (map 'list (lambda (c) (gethash "name" c)) (or cmds #()))))
+            (is (member "cells" names :test #'string=) "slash catalog includes cells")
+            (is (member "compact" names :test #'string=) "slash catalog includes compact alias")))))))
+
+(deftest acp-v2-slash-dialog-elicitation-and-notice-updates ()
+  (with-temp-gateway (port)
+    (nle:register-command "acp-test" "pickme"
+                          (lambda (args session-id)
+                            (declare (ignore session-id))
+                            (let ((trimmed (string-trim " " (or args ""))))
+                              (if (zerop (length trimmed))
+                                  (values "pick a fruit"
+                                          (nle:list-dialog
+                                           :title "Pick fruit"
+                                           :rows (list (list :label "Apple" :detail "crisp"
+                                                             :run (list :enter "/pickme apple"))
+                                                       (list :label "Mango" :detail "sweet"
+                                                             :run (list :enter "/pickme mango")))))
+                                  (format nil "picked ~a" trimmed))))
+                          :description "Test dialog command")
+    (unwind-protect
+        (with-acp (port send messages outcome)
+          (send (acp-call 1 "initialize"
+                          (nlk:json-object "protocolVersion" 2
+                                           "info" (nlk:json-object "name" "t3-code" "version" "0.1")
+                                           "capabilities" (nlk:json-object "elicitation" (nlk:json-object "form" (nlk:json-object))))))
+          (is (await (:timeout 10) (acp-answer (messages) 1)))
+          (send (acp-call 2 "session/new"
+                          (nlk:json-object "cwd" (namestring (fixture-workspace)) "mcpServers" #())))
+          (let ((id (await (:timeout 10) (nlk:json-value (acp-answer (messages) 2) :string "result" "sessionId"))))
+            (send (acp-call 3 "session/prompt"
+                            (nlk:json-object "sessionId" id
+                                             "prompt" (vector (nlk:json-object "type" "text" "text" "/pickme")))))
+            (is (await (:timeout 10) (acp-answer (messages) 3)))
+            (let ((req (await (:timeout 10)
+                         (find "elicitation/create" (messages)
+                               :key (lambda (m) (gethash "method" m)) :test #'equal))))
+              (is-present req "slash dialog triggers elicitation/create form"
+                (is (equal "form" (nlk:json-value req :string "params" "mode")))
+                (is (equal "Pick fruit" (nlk:json-value req :string "params" "message"))))
+              (send (nlk:json-object "jsonrpc" "2.0" "id" (gethash "id" req)
+                                     "result" (nlk:json-object "action" "accept"
+                                                               "content" (nlk:json-object "choice" "1")))))
+            (is (await (:timeout 10)
+                  (find-if (lambda (u)
+                             (and (equal "agent_message_chunk" (gethash "sessionUpdate" u))
+                                  (search "picked mango" (or (nlk:json-value u :string "content" "text") ""))))
+                           (acp-updates (messages) "agent_message_chunk"))))
+            ;; Organism notice reaches ACP as a notice session update.
+            (nle::broadcast-organism "organism.notice"
+                                     (nle::notice-payload "heads up" :warning "test-alert"))
+            (let ((notice (await (:timeout 10)
+                            (find-if (lambda (u) (equal "test-alert" (gethash "title" u)))
+                                     (acp-updates (messages) "notice")))))
+              (is-present notice "organism.notice maps to ACP notice update"
+                (is (equal "warning" (gethash "severity" notice)))
+                (is (equal "heads up" (gethash "description" notice)))))))
+      (nle::unregister-commands "acp-test"))))
+
+(deftest acp-nodecode-extension-methods ()
+  (with-temp-gateway (port)
+    (with-acp (port send messages outcome)
+      (send (acp-call 1 "initialize"
+                      (nlk:json-object "protocolVersion" 2
+                                       "info" (nlk:json-object "name" "t3-code" "version" "0.1")
+                                       "capabilities" (nlk:json-object))))
+      (is (await (:timeout 10) (acp-answer (messages) 1)))
+      ;; Extension methods work right after initialize with no session open.
+      (send (acp-call 2 "_nodecode/cells/list" (nlk:json-object)))
+      (send (acp-call 3 "_nodecode/generations/list" (nlk:json-object)))
+      (send (acp-call 4 "_nodecode/snapshots/list" (nlk:json-object)))
+      (send (acp-call 5 "_nodecode/organism/status" (nlk:json-object)))
+      (send (acp-call 6 "_nodecode/profiles/list" (nlk:json-object)))
+      (send (acp-call 7 "_nodecode/routing/get" (nlk:json-object)))
+      (send (acp-call 8 "_nodecode/keys/list" (nlk:json-object)))
+      (send (acp-call 9 "_nodecode/config/get" (nlk:json-object)))
+      (send (acp-call 10 "_nodecode/slash/run" (nlk:json-object "line" "/help")))
+      (send (acp-call 11 "_nodecode/cells/toggle" (nlk:json-object "name" "nodecode-mcp")))
+      (send (acp-call 12 "_nodecode/does-not-exist" (nlk:json-object)))
+      (let ((cells (await (:timeout 10) (acp-answer (messages) 2)))
+            (gens (await (:timeout 10) (acp-answer (messages) 3)))
+            (snaps (await (:timeout 10) (acp-answer (messages) 4)))
+            (status (await (:timeout 10) (acp-answer (messages) 5)))
+            (profiles (await (:timeout 10) (acp-answer (messages) 6)))
+            (routing (await (:timeout 10) (acp-answer (messages) 7)))
+            (keys (await (:timeout 10) (acp-answer (messages) 8)))
+            (config (await (:timeout 10) (acp-answer (messages) 9)))
+            (slash (await (:timeout 10) (acp-answer (messages) 10)))
+            (bad-toggle (await (:timeout 10) (acp-answer (messages) 11)))
+            (unknown (await (:timeout 10) (acp-answer (messages) 12))))
+        (is (vectorp (nlk:json-value cells :array "result" "cells")) "_nodecode/cells/list returns cells")
+        (is (vectorp (nlk:json-value gens :array "result" "changes")) "_nodecode/generations/list returns changes")
+        (is (vectorp (nlk:json-value snaps :array "result" "images")) "_nodecode/snapshots/list returns structured images")
+        (is (nlk:json-value status :object "result" "service") "_nodecode/organism/status returns service")
+        (is (vectorp (nlk:json-value profiles :array "result" "profiles")) "_nodecode/profiles/list returns profiles")
+        (is (nlk:json-value routing :object "result" "models") "_nodecode/routing/get returns models")
+        (is (vectorp (nlk:json-value keys :array "result" "providers")) "_nodecode/keys/list returns providers")
+        (is (vectorp (nlk:json-value config :array "result" "sections")) "_nodecode/config/get returns sections")
+        (is (stringp (nlk:json-value slash :string "result" "text")) "_nodecode/slash/run returns text")
+        (is (eql -32602 (nlk:json-value bad-toggle :integer "error" "code")) "missing on rejected with -32602")
+        (is (eql -32601 (nlk:json-value unknown :integer "error" "code")) "unknown _nodecode/* rejected with -32601")))))
