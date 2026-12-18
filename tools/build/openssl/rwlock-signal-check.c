@@ -158,6 +158,27 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  // Check restoration both inside and outside an existing GC mask. Leave
+  // an unrelated signal blocked to catch an accidental clear of the mask.
+  sigset_t previous, mask, after;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGUSR1);
+  if (pthread_sigmask(SIG_BLOCK, &mask, &previous) != 0) return 2;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGUSR2);
+  for (int blocked = 0; blocked <= 1; ++blocked) {
+    if (pthread_sigmask(blocked ? SIG_BLOCK : SIG_UNBLOCK, &mask, NULL) != 0) return 2;
+    void *ctx = p_ctx_new();
+    if (!ctx) return 2;
+    p_ctx_free(ctx);
+    if (pthread_sigmask(SIG_BLOCK, NULL, &after) != 0 ||
+        sigismember(&after, SIGUSR2) != blocked || sigismember(&after, SIGUSR1) != 1) {
+      fprintf(stderr, "rwlock-signal-check: FAIL (context changed the signal mask)\n");
+      return 1;
+    }
+  }
+  if (pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0) return 2;
+
   pthread_t watchdog, signaler;
   if (pthread_create(&watchdog, NULL, watchdog_main, NULL) != 0) {
     perror("rwlock-signal-check: pthread_create(watchdog)");

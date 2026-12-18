@@ -28,6 +28,13 @@ if nm -u "$libcrypto" "$libssl" | grep -E 'pthread_rwlock_'; then
 fi
 echo "rwlock-signal-check: ok (zero pthread_rwlock_* imports in $prefix/lib)"
 
+# The pinned OpenSSL otherwise imports no pthread_sigmask. Stress alone
+# misses a worker parked inside pthread_key_delete on many runs.
+if ! nm -u "$libcrypto" | grep -q '_pthread_sigmask$'; then
+  echo "rwlock-signal-check: FAIL (libcrypto lacks Darwin GC signal masking)" >&2
+  exit 1
+fi
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
