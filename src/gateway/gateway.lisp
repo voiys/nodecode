@@ -1648,10 +1648,12 @@ projections. PREFILL is a harness turn's first round (RUN)."
                  ;; would leave the admitted turn with no owner, so it is
                  ;; failed here, durably -- the invariant above, held for RUN.
                  (handler-case
-                     (run prompt :session (intern-session session-id)
-                                 :admitted-turn turn
-                                 :images images
-                                 :prefill prefill)
+                     ;; Covers a stop racing recovery or queue promotion.
+                     (unless (nlk::honor-stop-intent turn)
+                       (run prompt :session (intern-session session-id)
+                                   :admitted-turn turn
+                                   :images images
+                                   :prefill prefill))
                    (serious-condition (condition)
                      (ignore-errors
                       (unless (nlk:turn-terminal-kind turn-id)

@@ -1549,6 +1549,28 @@ background_shell metadata (result text \"\", tool name \"snippet\")."
   "The result boot recovery records for a tool call the dead process never
 answered.")
 
+(defun stop-intent-path (path session-id kind id)
+  "A stop request can outlive the socket, even when the owner cannot take a
+write. Never open a second writer. Scope the marker to one store and one
+admission, never to the session's next turn."
+  (let ((key (sha256-text (encode-json-object (vector session-id kind id)))))
+    (pathname (format nil "~a.stop-~a" (namestring path) (subseq key 7)))))
+
+(defun persist-stop-intent (path session-id kind id)
+  (write-file-atomically (stop-intent-path path session-id kind id) "stop" :mode #o600))
+
+(defun pending-stop-intent (turn &aux (path (store-path *store*)))
+  (or (probe-file (stop-intent-path path turn.session-id "turn" turn.turn-id))
+      (probe-file (stop-intent-path path turn.session-id "command" turn.command-id))))
+
+(defun honor-stop-intent (turn)
+  "Only the owner records a cancellation. A crash before commit leaves the
+request in place. A crash after commit cannot reopen a terminal turn."
+  (when-let (marker (pending-stop-intent turn))
+    (cancel-turn turn "stopped by the operator")
+    (when (probe-file marker) (delete-file marker))
+    t))
+
 (defun recover-interrupted-turns ()
   "Mark orphaned starts resumable; execution is owned by the gateway worker."
   ;; Every open tool call of an orphaned turn closes first, so the resumed
@@ -1574,10 +1596,10 @@ answered.")
                       (list :call-id call-id
                             :tool-name (or (json-value payload :string "tool-name") "unknown")
                             :result +restart-tool-result+)))))
-      ;; Then one idempotent non-terminal suspension marker.
-      (with-store-transaction (handle)
-         (unless (events :turn-id turn.turn-id :kind +kind-turn-suspended+ :as :exists)
-           (append-turn-event-row handle turn +kind-turn-suspended+
-                                  (list :reason "process restart" :resumable t)))))))
+      (unless (honor-stop-intent turn)
+        (with-store-transaction (handle)
+          (unless (events :turn-id turn.turn-id :kind +kind-turn-suspended+ :as :exists)
+            (append-turn-event-row handle turn +kind-turn-suspended+
+                                   (list :reason "process restart" :resumable t))))))))
 
 (pushnew #'recover-interrupted-turns *store-open-hooks*)

@@ -53,6 +53,7 @@ head, saying how much was left out.")
   (output-lock (bt2:make-lock :name "acp-output") :read-only t)
   (lock (bt2:make-lock :name "acp-state") :read-only t)
   (port nil)
+  (store-path nil)
   (token nil)
   ;; The process the client's agent runs in, as its links' subscribe says
   ;; it: the organism holds the MCP servers this agent hands its sessions as
@@ -108,6 +109,9 @@ head, saying how much was left out.")
   ;; :ATTACHING, :ATTACHED, :LOST (the gateway let go; a reattach is due) or :CLOSED.
   (link :attaching)
   (cursor nil)
+  ;; A new stdio process can see an active turn without owning its request.
+  ;; Only an explicit session/cancel may stop this observed turn.
+  (observed-turn nil)
   ;; How the next whole replay is read: :HISTORY, sent as updates (session/load);
   ;; :QUIET, read for its cursor alone (session/new, session/resume, a resync).
   (replay :quiet)
@@ -785,6 +789,39 @@ its result, and a client would show it running for good."
   (and turn-id
        (find turn-id session.prompts :key #'acp-prompt-entry-turn :test #'equal)))
 
+(defun acp-request-stop (agent session kind id)
+  "Persist the exact target before attempting socket delivery. A disconnected
+agent can still prevent a dead owner from resuming the work on the next boot."
+  (when agent.store-path
+    (handler-case (nlk::persist-stop-intent agent.store-path session.id kind id)
+      (error (condition)
+        (acp-emit-notice agent session "error" "Could not persist stop request"
+                         (princ-to-string condition)))))
+  (when session.ws
+    (handler-case
+        (if (equal kind "turn")
+            (send-cancel-turn session.ws session.id id)
+            (send-withdraw-prompt session.ws session.id id))
+      (error (condition)
+        (acp-emit-notice agent session "warning" "Stop delivery unconfirmed"
+                         (princ-to-string condition))))))
+
+(defun acp-clear-stop (agent session kind id)
+  (when (and agent.store-path id)
+    (let ((file (nlk::stop-intent-path agent.store-path session.id kind id)))
+      (when (probe-file file)
+        (handler-case (delete-file file)
+          (file-error (condition)
+            (when (probe-file file)
+              (warn "Stop marker cleanup failed: ~a" condition))))))))
+
+(defun acp-observe-turn (agent session kind turn)
+  (bt2:with-lock-held (agent.lock)
+    (cond ((equal kind "turn.started") (setf session.observed-turn turn))
+          ((and (equal turn session.observed-turn)
+                (member kind '("turn.completed" "turn.failed" "turn.cancelled") :test #'equal))
+           (setf session.observed-turn nil)))))
+
 (defun acp-on-fact (agent session fact &key history)
   "Send the client what FACT, one durable fact of SESSION, says: as history
 (a load's replay) or as it lands."
@@ -792,6 +829,7 @@ its result, and a client would show it running for good."
         (payload (json-value fact :object "event" "payload"))
         (turn (json-value fact :string "turn_id"))
         (version (acp-protocol-key agent)))
+    (acp-observe-turn agent session kind turn)
     (when (and (equal kind "turn.input_committed")
                (equal "recorded" (json-value payload :string "disposition")))
       (when turn
@@ -964,9 +1002,15 @@ must still go."
                  (when-let (entry (acp-find-prompt-by-turn session turn))
                    (setf session.prompts (delete entry session.prompts :test #'eq :count 1))
                    entry))))
-    (when entry
+    (when (and entry entry.cancelled)
+      (acp-clear-stop agent session "command" entry.command))
+    (acp-clear-stop agent session "turn" turn)
+    (when (or entry (and (eq (acp-protocol-key agent) :v2)
+                         (equal session.v2-state "running")
+                         (null session.prompts)))
       (acp-usage-update agent session)
-      (acp-wire-turn-ended (acp-protocol-key agent) agent session entry kind payload))))
+      (acp-wire-turn-ended (acp-protocol-key agent) agent session
+                           (or entry (make-acp-prompt-entry)) kind payload))))
 
 (defun acp-on-replay (agent session frame payload)
   "One chunk of SESSION's replay: sent as history while a load waits on it,
@@ -980,8 +1024,10 @@ folded onto what was read after a resume, read for its cursor otherwise."
             unless (and resumed seq session.cursor (<= seq session.cursor))
               do (cond (resumed (acp-on-fact agent session fact))
                        ((eq session.replay :history) (acp-on-fact agent session fact :history t))
-                       ((equal "turn.started" (json-value fact :string "event" "type"))
-                        (setf session.begun t)))
+                       (t
+                        (let ((kind (json-value fact :string "event" "type")))
+                          (acp-observe-turn agent session kind (json-value fact :string "turn_id"))
+                          (when (equal "turn.started" kind) (setf session.begun t)))))
                  (when seq (setf session.cursor (max seq (or session.cursor 0)))))
       (when final
         (when-let (cursor (json-value frame :integer "cursor"))
@@ -1048,6 +1094,7 @@ to SESSION's pending prompt entries."
                          (setf session.prompts (delete entry session.prompts :test #'eq :count 1))
                          entry))))
          (when entry
+           (acp-clear-stop agent session "command" entry.command)
            (acp-wire-prompt-withdrawn version agent session entry))))
       (t
        (let ((entry (bt2:with-lock-held (agent.lock)
@@ -1531,21 +1578,18 @@ drop MCP servers, and sever the gateway link."
         (v2-p (eq :v2 (acp-protocol-key agent))))
     (acp-cancel-open-questions agent session)
     (when cancelled-p
-      ;; Let the :cancel-turn / :withdraw-prompt frame flush to the gateway
-      ;; (and give v2 a brief window for turn.cancelled to land naturally)
-      ;; before severing the socket.
-      (if v2-p
-          (wait-until (lambda () (equal session.v2-state "idle"))
-                      (deadline-after 0.5) 0.02)
-          (sleep 0.05))))
+      ;; The prompt leaves the list only on a terminal fact or withdrawal.
+      (wait-until (lambda () (bt2:with-lock-held (agent.lock) (null session.prompts)))
+                  (deadline-after 2) 0.02)))
   (let ((entries (bt2:with-lock-held (agent.lock)
                    (remhash session.id agent.sessions)
                    (shiftf session.prompts '()))))
-    (when (or entries (and (eq :v2 (acp-protocol-key agent))
-                           (not (equal session.v2-state "idle"))))
-      (acp-wire-close-pending (acp-protocol-key agent) agent session entries)))
-  (acp-drop-mcp-servers agent session)
-  (acp-detach session))
+    (when entries
+      (acp-wire-close-pending (acp-protocol-key agent) agent session entries))
+    (acp-detach session)
+    (when entries
+      (acp-refuse -32603 "Gateway did not confirm cancellation of session ~a" session.id))
+    (acp-drop-mcp-servers agent session)))
 
 (defun acp-close-session (agent params)
   "session/close: its turn cancelled, its prompt answered, its open questions
@@ -1847,7 +1891,7 @@ returned dialogs via ACP elicitation when the client supports form elicitation."
                 (acp-respond-error agent id (acp-refusal-code refusal) (acp-refusal-message refusal)))))))
     :deferred))
 
-(defun acp-cancel (agent session)
+(defun acp-cancel (agent session &key explicit)
   "Stop SESSION's active turn and withdraw any prompts parked in core's durable queue."
   (multiple-value-bind (turns queued had-any)
       (bt2:with-lock-held (agent.lock)
@@ -1856,14 +1900,15 @@ returned dialogs via ACP elicitation when the client supports form elicitation."
             (setf entry.cancelled t)
             (cond ((eq entry.state :queued)
                    (when entry.command (push entry.command queued)))
+                  ((and (eq entry.state :submitting) entry.command) (push entry.command queued))
                   ((stringp entry.turn)
                    (push entry.turn turns))))
+          (when (and explicit (not had-any) session.observed-turn)
+            (push session.observed-turn turns)
+            (setf had-any t))
           (values (nreverse turns) (nreverse queued) had-any)))
-    (when session.ws
-      (dolist (command queued)
-        (ignore-errors (send-withdraw-prompt session.ws session.id command)))
-      (dolist (turn turns)
-        (ignore-errors (send-cancel-turn session.ws session.id turn))))
+    (dolist (command queued) (acp-request-stop agent session "command" command))
+    (dolist (turn turns) (acp-request-stop agent session "turn" turn))
     (when had-any
       (acp-cancel-open-questions agent session))
     had-any))
@@ -1881,7 +1926,7 @@ matching in-flight prompt or withdraw a queued one."
                                             :key #'acp-prompt-entry-id :test #'equal))
                        (setf entry.cancelled t
                              session candidate)
-                       (cond ((eq entry.state :queued)
+                       (cond ((member entry.state '(:queued :submitting))
                               (setf target-command entry.command))
                              ((eq entry.state :slash)
                               (setf session.prompts (delete entry session.prompts :test #'eq :count 1)
@@ -1894,11 +1939,8 @@ matching in-flight prompt or withdraw a queued one."
         (acp-respond-error agent cancel-slash -32800 "request cancelled"))
       (when session
         (acp-cancel-open-questions agent session))
-      (when (and session session.ws)
-        (when target-command
-          (ignore-errors (send-withdraw-prompt session.ws session.id target-command)))
-        (when target-turn
-          (ignore-errors (send-cancel-turn session.ws session.id target-turn))))
+      (when target-command (acp-request-stop agent session "command" target-command))
+      (when target-turn (acp-request-stop agent session "turn" target-turn))
       (and session t))))
 
 (defun acp-set-config-option (agent params)
@@ -2147,7 +2189,7 @@ to the organism and wakes awaiting slash elicitations."
 
 (defmethod acp-wire-prompt-withdrawn ((version (eql :v1)) agent session entry)
   (declare (ignore session))
-  (acp-respond agent entry.id (json-object "stopReason" "cancelled")))
+  (acp-respond-error agent entry.id -32603 "Session closed without a confirmed turn outcome"))
 
 (defmethod acp-wire-turn-ended ((version (eql :v1)) agent session entry kind payload)
   (declare (ignore session))
@@ -2155,8 +2197,7 @@ to the organism and wakes awaiting slash elicitations."
     (flet ((stop (reason)
              (acp-respond agent entry.id
                           (json-object "stopReason" reason :opt "usage" usage))))
-      (cond (entry.cancelled (stop "cancelled"))
-            ((equal kind "turn.completed") (stop "end_turn"))
+      (cond ((equal kind "turn.completed") (stop "end_turn"))
             ((equal kind "turn.cancelled") (stop "cancelled"))
             (t (acp-respond-error agent entry.id -32603
                                   (or (json-value payload :text "detail") "the turn failed")))))))
@@ -2189,7 +2230,7 @@ to the organism and wakes awaiting slash elicitations."
   (declare (ignore session))
   (dolist (entry entries)
     (when entry.id
-      (acp-respond agent entry.id (json-object "stopReason" "cancelled")))))
+      (acp-respond-error agent entry.id -32603 "Session closed without a confirmed turn outcome"))))
 
 (defmethod acp-wire-method-handler ((version (eql :v1)) method)
   (cond
@@ -2406,9 +2447,7 @@ answer the held session/prompt RPC id with {messageId}."
   (when entry.id
     (acp-v2-insert-prompt agent session entry))
   (let ((usage (acp-turn-usage entry)))
-    (cond (entry.cancelled
-           (acp-v2-state-update agent session "idle" :stop-reason "cancelled" :usage usage))
-          ((equal kind "turn.completed")
+    (cond ((equal kind "turn.completed")
            (acp-v2-state-update agent session "idle" :stop-reason "end_turn" :usage usage))
           ((equal kind "turn.cancelled")
            (acp-v2-state-update agent session "idle" :stop-reason "cancelled" :usage usage))
@@ -2454,10 +2493,12 @@ answer the held session/prompt RPC id with {messageId}."
 (defmethod acp-wire-close-pending ((version (eql :v2)) agent session entries)
   (dolist (entry entries)
     (when-let (rpc-id (bt2:with-lock-held (agent.lock) (shiftf entry.id nil)))
-      (acp-respond-error agent rpc-id -32800 "session closed before prompt insertion")))
+      (acp-respond-error agent rpc-id -32603 "Session closed without a confirmed prompt outcome")))
   (when (bt2:with-lock-held (agent.lock)
           (not (equal session.v2-state "idle")))
-    (acp-v2-state-update agent session "idle" :stop-reason "cancelled")))
+    (acp-v2-state-update agent session "idle" :stop-reason "error"
+                         :error (json-object "code" -32603
+                                             "message" "Session closed without a confirmed turn outcome"))))
 
 (defmethod acp-wire-method-handler ((version (eql :v2)) method)
   (cond
@@ -2719,7 +2760,7 @@ or an answer to a request of ours."
         ((not id-present-p)
          (cond ((equal method "session/cancel")
                 (when-let (session (ignore-errors (acp-session-of agent params)))
-                  (acp-cancel agent session)))
+                  (acp-cancel agent session :explicit t)))
                ((equal method "$/cancel_request")
                 (acp-cancel-request agent (gethash "requestId" params)))))
         ((not (acp-valid-request-id-p id))
@@ -2756,14 +2797,14 @@ or an answer to a request of ours."
 
 ;;; --- the process ------------------------------------------------------------
 
-(defun run-acp (&key port token find-port (input *standard-input*) (output *standard-output*)
+(defun run-acp (&key port token store-path find-port (input *standard-input*) (output *standard-output*)
                      (pid (sb-posix:getpid)) protocol-mode)
   "Serve one ACP client on INPUT and OUTPUT against the gateway at PORT,
 TOKEN its operator token, FIND-PORT how a link the gateway let go finds the
 organism serving next (a function of a deadline), PID the process it says
 it is (this one's; a test names another), PROTOCOL-MODE auto|1|2. => :EOF
 once INPUT ends, or why the agent could not go on."
-  (let ((agent (make-acp-agent :output output :port port :token token
+  (let ((agent (make-acp-agent :output output :port port :token token :store-path store-path
                                :find-port find-port :pid pid
                                :protocol-mode (acp-resolve-protocol-mode protocol-mode))))
     (spawn "acp-input"
@@ -2806,7 +2847,7 @@ Exits 0 when stdin ends; signals why when the organism cannot be reached."
       (with-cleanup ((stop-front :why (and (eq outcome :eof) "quit")))
         (let ((port (or (find-port (deadline-after *rpc-attach-seconds*))
                         (error "no organism serves ~a" (namestring path)))))
-          (setf outcome (run-acp :port port :token (gateway-configured-operator-token)
+          (setf outcome (run-acp :port port :store-path path :token (gateway-configured-operator-token)
                                  :find-port #'find-port :output output
                                  :protocol-mode protocol-mode)))))
     (unless (eq outcome :eof)
