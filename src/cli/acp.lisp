@@ -112,6 +112,13 @@ head, saying how much was left out.")
   ;; A new stdio process can see an active turn without owning its request.
   ;; Only an explicit session/cancel may stop this observed turn.
   (observed-turn nil)
+  ;; One outstanding get_state per socket. Only an answer on that socket
+  ;; proves the gateway is processing commands. A ping can sit in a buffer.
+  (probe nil)
+  (probe-deadline nil)
+  (outage-deadline nil)
+  (recovering nil)
+  (gateway-build nil)
   ;; How the next whole replay is read: :HISTORY, sent as updates (session/load);
   ;; :QUIET, read for its cursor alone (session/new, session/resume, a resync).
   (replay :quiet)
@@ -432,17 +439,23 @@ and return once attached. A gateway that is not there is GATEWAY-UNREACHED."
     (wsd:on :message ws
             (lambda (message)
               (if (eq (car state) :attached)
-                  (handler-case (acp-on-frame agent session message)
-                    (error (condition)
-                      (format *error-output* "nodecode acp: a frame of ~a: ~a~%" session.id condition)))
+                  (when (eq ws session.ws)
+                    (handler-case (acp-on-frame agent session message)
+                      (error (condition)
+                        (acp-link-lost agent session ws (princ-to-string condition)))))
                   (handler-case
                       (let ((frame (nlk:decode-sync-message message)))
                         (case (nlk:sync-message-type frame)
                           (:gateway-connect-challenge
                            (answer-gateway-challenge ws frame "acp" agent.token))
                           (:gateway-connect-ack
-                           (setf (car state) :attached)
                            (acp-subscribe agent session ws)
+                           (bt2:with-lock-held (agent.lock)
+                             (when (and (eq ws session.ws) (not (eq session.link :closed)))
+                               (setf session.link :attached
+                                     session.gateway-build (json-value (nlk:sync-message-payload frame)
+                                                                      :string "version")
+                                     (car state) :attached)))
                            (bt2:signal-semaphore ready))
                           (:gateway-connect-rejected
                            (setf (car state) (or (gethash "message" (nlk:sync-message-payload frame))
@@ -458,19 +471,21 @@ and return once attached. A gateway that is not there is GATEWAY-UNREACHED."
                   (progn (setf (car state) (format nil "the gateway closed the connection~@[: ~a~]"
                                                    (and (plusp (length reason)) reason)))
                          (bt2:signal-semaphore ready)))))
-    (setf session.ws ws)
+    (bt2:with-lock-held (agent.lock)
+      (when (eq session.link :closed) (return-from acp-attach session))
+      (setf session.ws ws session.probe nil))
     (handler-case (wsd:start-connection ws)
       (error (condition) (setf (car state) (princ-to-string condition))))
     (when (null (car state))
-      (bt2:wait-on-semaphore ready :timeout *rpc-attach-seconds*))
+      (bt2:wait-on-semaphore ready :timeout (min 8 *rpc-attach-seconds*)))
     (unless (eq (car state) :attached)
       (ignore-errors (nlk:sever-websocket ws))
       (error 'gateway-unreached :port agent.port
                                 :why (or (car state) "the gateway never answered the handshake")))
-    (bt2:with-lock-held (agent.lock)
-      (if (eq session.link :closed)
-          (ignore-errors (nlk:sever-websocket ws))
-          (setf session.link :attached)))
+    (when (and session.gateway-build (not (equal session.gateway-build (effective-version))))
+      (acp-emit-notice agent session "warning" "Nodecode builds differ"
+                       (format nil "Gateway ~a, ACP ~a. Reopen the client after updating the bridge."
+                               session.gateway-build (effective-version))))
     session))
 
 (defun acp-detach (session)
@@ -484,11 +499,17 @@ and return once attached. A gateway that is not there is GATEWAY-UNREACHED."
 serves next, unless the session was closed or the link replaced."
   (when (bt2:with-lock-held (agent.lock)
           (when (and (eq ws session.ws) (eq session.link :attached))
-            (setf session.link :lost)
+            (setf session.link :lost session.ws nil session.probe nil
+                  session.recovering (loop for entry in session.prompts
+                                           unless (eq entry.state :slash) collect entry)
+                  session.outage-deadline (or session.outage-deadline
+                                              (deadline-after *acp-reattach-seconds*)))
             t))
     (format *error-output* "nodecode acp: the organism let go of ~a~@[ (~a)~]; attaching again~%"
             session.id (and (plusp (length why)) why))
-    (acp-reattach agent)))
+    (acp-emit-notice agent session "warning" "Reconnecting to Nodecode" why)
+    (acp-reattach agent)
+    (spawn "acp-release-link" (nlk:sever-websocket ws))))
 
 (defun acp-reattach (agent)
   "Attach every lost link again, to the organism serving the store now --
@@ -505,7 +526,10 @@ and the agent ends."
                           (loop for session being the hash-values of agent.sessions
                                 when (eq session.link :lost) collect session))))
               (when (null lost) (return))
-              (let ((port (and agent.find-port (funcall agent.find-port deadline))))
+              (let ((port (handler-case (and agent.find-port (funcall agent.find-port deadline))
+                            (error (condition)
+                              (acp-give-up agent lost (princ-to-string condition))
+                              (return)))))
                 (when (null port)
                   (acp-give-up agent lost "no organism serves this home any more")
                   (return))
@@ -518,20 +542,20 @@ and the agent ends."
                       (bt2:with-lock-held (agent.lock)
                         (unless (eq session.link :closed) (setf session.link :lost))))))
                 (when (>= (get-internal-real-time) deadline)
-                  (acp-give-up agent (remove :attached lost :key #'acp-session-link)
+                  (acp-give-up agent (remove-if-not (lambda (item) (eq :lost (acp-session-link item))) lost)
                                "the organism could not be reached again")
                   (return))
                 (sleep 0.05)))))))))
 
 (defun acp-resend-mcp-servers (agent session)
   "Hand the organism SESSION's MCP servers again, when the client handed it
-any: one that restarted holds none. A refusal is said on stderr, and the
+any: one that restarted holds none. A refusal is a client notice, and the
 session goes on without them."
   (when-let (servers session.mcp-servers)
     (handler-case (acp-send-mcp-servers agent session.id servers)
       (error (condition)
-        (format *error-output* "nodecode acp: the MCP servers of ~a were not handed again: ~a~%"
-                session.id condition)))))
+        (acp-emit-notice agent session "error" "MCP servers could not be restored"
+                         (princ-to-string condition))))))
 
 (defun acp-give-up (agent sessions why)
   "SESSIONS lost their organism for good: their prompts fail with WHY, and
@@ -539,9 +563,9 @@ the agent ends."
   (dolist (session sessions)
     (let ((entries (bt2:with-lock-held (agent.lock)
                      (shiftf session.prompts '()))))
-      (dolist (entry entries)
-        (when entry.id
-          (acp-respond-error agent entry.id -32603 why)))))
+      (acp-emit-notice agent session "error" "Nodecode gateway unavailable" why)
+      (when session.opening (acp-respond-error agent (shiftf session.opening nil) -32603 why))
+      (when entries (acp-wire-close-pending (acp-protocol-key agent) agent session entries))))
   (when sessions
     (acp-end agent why)))
 
@@ -1008,9 +1032,18 @@ must still go."
     (when (or entry (and (eq (acp-protocol-key agent) :v2)
                          (equal session.v2-state "running")
                          (null session.prompts)))
-      (acp-usage-update agent session)
       (acp-wire-turn-ended (acp-protocol-key agent) agent session
-                           (or entry (make-acp-prompt-entry)) kind payload))))
+                           (or entry (make-acp-prompt-entry)) kind payload)
+      (acp-usage-update agent session))))
+
+(defun acp-recovering-fact-p (agent session fact)
+  "A whole replay may include every earlier prompt from this client too."
+  (let ((turn (json-value fact :string "turn_id"))
+        (command (json-value fact :string "event" "metadata" "command_id")))
+    (bt2:with-lock-held (agent.lock)
+      (loop for entry in session.recovering
+            thereis (or (and turn (equal entry.turn turn))
+                        (and command (equal entry.command command)))))))
 
 (defun acp-on-replay (agent session frame payload)
   "One chunk of SESSION's replay: sent as history while a load waits on it,
@@ -1022,7 +1055,8 @@ folded onto what was read after a resume, read for its cursor otherwise."
       (loop for fact across (or (json-value payload :array "accumulated_frames") #())
             for seq = (json-value fact :integer "seq")
             unless (and resumed seq session.cursor (<= seq session.cursor))
-              do (cond (resumed (acp-on-fact agent session fact))
+              do (cond ((or resumed (and session.recovering (acp-recovering-fact-p agent session fact)))
+                        (acp-on-fact agent session fact))
                        ((eq session.replay :history) (acp-on-fact agent session fact :history t))
                        (t
                         (let ((kind (json-value fact :string "event" "type")))
@@ -1037,6 +1071,7 @@ folded onto what was read after a resume, read for its cursor otherwise."
               (title (json-value payload :text "title"))
               (active (equal "active" (json-value payload :string "admission_state"))))
           (bt2:with-lock-held (agent.lock)
+            (unless active (setf session.observed-turn nil))
             (setf session.v2-state
                   (cond ((plusp (hash-table-count session.questions)) "requires_action")
                         (active "running")
@@ -1079,6 +1114,47 @@ than once goes out once."
       (acp-update agent session (json-object "sessionUpdate" "available_commands_update"
                                              "availableCommands" commands)))))
 
+(defun acp-reconcile (agent session result)
+  "A probe after replay resolves admissions whose RPC response was lost.
+Never infer ownership from a busy session and never repeat an unknown write."
+  (let ((active (json-value result :string "response" "turn_id"))
+        (pending (json-value result :array "response" "pending_prompts"))
+        (actions nil)
+        (restored nil))
+    (bt2:with-lock-held (agent.lock)
+      (unless (and session.probe (equal session.probe (gethash "command_id" result)))
+        (return-from acp-reconcile nil))
+      (setf session.probe nil)
+      (unless (equal "accepted" (gethash "status" result))
+        (error "Gateway refused session state: ~a" (gethash "message" result)))
+      (setf restored (shiftf session.outage-deadline nil))
+      (dolist (entry (shiftf session.recovering nil))
+        (when (member entry session.prompts)
+          (cond ((and entry.turn (equal active entry.turn))
+                 (push (cons :active entry) actions))
+                ((and (null entry.turn)
+                      (find entry.command pending :test #'equal
+                            :key (lambda (item) (gethash "command_id" item))))
+                 (setf entry.state :queued)
+                 (push (cons :queued entry) actions))
+                (t
+                 (setf session.prompts (delete entry session.prompts))
+                 (push (cons :unknown entry) actions))))))
+    (dolist (action (nreverse actions))
+      (let ((entry (cdr action)))
+        (ecase (car action)
+          (:active
+           (acp-wire-prompt-promoted (acp-protocol-key agent) agent session entry entry.turn)
+           (when entry.cancelled (acp-request-stop agent session "turn" entry.turn)))
+          (:queued
+           (when entry.cancelled (acp-request-stop agent session "command" entry.command)))
+          (:unknown
+           (acp-wire-prompt-rejected
+            (acp-protocol-key agent) agent session entry
+            (json-object "message" "Gateway could not confirm the prompt after reconnect. Check history before retrying."))))))
+    (when restored
+      (acp-emit-notice agent session "info" "Nodecode reconnected" session.gateway-build))))
+
 (defun acp-on-result (agent session result)
   "A command's RESULT: correlates start_turn and withdraw_prompt results back
 to SESSION's pending prompt entries."
@@ -1086,6 +1162,8 @@ to SESSION's pending prompt entries."
         (status (json-value result :string "status"))
         (version (acp-protocol-key agent)))
     (cond
+      ((equal "get_state" (gethash "command" result))
+       (acp-reconcile agent session result))
       ((and (equal "withdraw_prompt" (json-value result :string "command"))
             (equal "accepted" status))
        (let* ((prompt-id (json-value result :text "response" "prompt_id"))
@@ -1574,8 +1652,7 @@ those begun in CWD alone when it is given."
 (defun acp-close-local-session (agent session)
   "Tear down SESSION locally: cancel turns/prompts, withdraw open questions,
 drop MCP servers, and sever the gateway link."
-  (let ((cancelled-p (acp-cancel agent session))
-        (v2-p (eq :v2 (acp-protocol-key agent))))
+  (let ((cancelled-p (acp-cancel agent session)))
     (acp-cancel-open-questions agent session)
     (when cancelled-p
       ;; The prompt leaves the list only on a terminal fact or withdrawal.
@@ -2797,6 +2874,33 @@ or an answer to a request of ours."
 
 ;;; --- the process ------------------------------------------------------------
 
+(defun acp-watch-link (agent session)
+  "Detect a live socket with a frozen owner. Time only a gateway round trip,
+never a model response, user decision or tool execution."
+  (let ((now (get-internal-real-time)) (ws nil) (probe nil))
+    (case (bt2:with-lock-held (agent.lock)
+            (setf ws session.ws)
+            (cond ((eq session.link :closed) nil)
+                  ((and session.outage-deadline (>= now session.outage-deadline)) :failed)
+                  ((eq session.link :lost) :retry)
+                  ((not (eq session.link :attached)) nil)
+                  (session.probe (when (>= now session.probe-deadline) :timeout))
+                  ((or session.outage-deadline session.prompts session.observed-turn session.opening)
+                   (setf probe (nlk:make-durable-id "acp-probe")
+                         session.probe probe session.probe-deadline (deadline-after 15))
+                   :probe)
+                  (t :ping)))
+      (:failed (acp-give-up agent (list session) "Gateway failed to answer after reconnect"))
+      (:retry (acp-reattach agent))
+      (:timeout (acp-link-lost agent session ws "Gateway state probe timed out"))
+      ((:ping :probe)
+       (handler-case
+           (if probe
+               (send-gateway-command ws :get-state (json-object "session_id" session.id)
+                                     :command-id probe)
+               (wsd:send-ping ws))
+         (error (condition) (acp-link-lost agent session ws (princ-to-string condition))))))))
+
 (defun run-acp (&key port token store-path find-port (input *standard-input*) (output *standard-output*)
                      (pid (sb-posix:getpid)) protocol-mode)
   "Serve one ACP client on INPUT and OUTPUT against the gateway at PORT,
@@ -2819,19 +2923,36 @@ once INPUT ends, or why the agent could not go on."
             finally (acp-end agent :eof)))
     ;; Parked for the agent's life, each link pinged every idle beat so the
     ;; gateway's read timeout never takes a quiet client for a dead one.
-    (loop until (bt2:wait-on-semaphore agent.done :timeout *sync-keepalive-seconds*)
+    (loop until (bt2:wait-on-semaphore agent.done :timeout (min 5 *sync-keepalive-seconds*))
           do (dolist (session (bt2:with-lock-held (agent.lock)
                                 (alexandria:hash-table-values agent.sessions)))
-               (when (and session.ws (eq session.link :attached))
-                 (ignore-errors (wsd:send-ping session.ws)))))
+               (acp-watch-link agent session)))
     ;; The organism outlives this client when it serves on: what the client
     ;; handed its sessions goes with the client.
     (dolist (session (bt2:with-lock-held (agent.lock)
                        (alexandria:hash-table-values agent.sessions)))
       (acp-cancel-open-questions agent session)
-      (acp-drop-mcp-servers agent session)
+      ;; A dead gateway cannot acknowledge HTTP cleanup. Server ownership
+      ;; expires with the last socket for this pid.
+      (when (eq agent.outcome :eof) (acp-drop-mcp-servers agent session))
       (acp-detach session))
     agent.outcome))
+
+(defun acp-serving-port (path deadline &key (managed-p #'gateway-supervises-p)
+                                           (start #'nlk:gateway-start)
+                                           (discover #'store-organism-port))
+  "Leave a supervised store in the service manager's hands, including in
+the short gap with no owner during a restart. Ask it to start just once
+per discovery, never launch an ACP-owned competitor for that store."
+  (if (funcall managed-p path)
+      (let ((requested nil))
+        (funcall discover path deadline
+                 :start (lambda (store)
+                          (unless requested
+                            (unless (funcall start)
+                              (error "The service manager refused to start the gateway for ~a" store))
+                            (setf requested t)))))
+      (funcall discover path deadline)))
 
 (defun acp-main (store-path &key protocol-mode)
   "`nodecode acp': an Agent Client Protocol agent on stdio for the organism
@@ -2843,7 +2964,7 @@ Exits 0 when stdin ends; signals why when the organism cannot be reached."
          (output *standard-output*)
          (*standard-output* *error-output*)
          (outcome nil))
-    (flet ((find-port (deadline) (store-organism-port path deadline)))
+    (flet ((find-port (deadline) (acp-serving-port path deadline)))
       (with-cleanup ((stop-front :why (and (eq outcome :eof) "quit")))
         (let ((port (or (find-port (deadline-after *rpc-attach-seconds*))
                         (error "no organism serves ~a" (namestring path)))))
