@@ -1771,34 +1771,38 @@ SQLite command_id deduplication recognizes idempotencyKey across connections."
 (defun acp-start-prompt (agent id session text images &key idempotency-key message-id)
   "Submit TEXT and IMAGES on SESSION through core's durable turn queue -- or
 run a slash command when LINE names one. => :DEFERRED."
-  (when (and (null images) (acp-slash-command-p agent text))
-    (return-from acp-start-prompt
-      (acp-slash agent id session text :message-id message-id :idempotency-key idempotency-key)))
-  (unless (wait-until (lambda () (member session.link '(:attached :closed)))
-                      (deadline-after *acp-reattach-seconds*) 0.05)
-    (acp-refuse -32603 "the organism is not reachable"))
-  (when (eq session.link :closed)
-    (acp-refuse-unknown session.id "session ~a is closed" session.id))
-  (let* ((command (if idempotency-key
-                      (acp-idempotency-command-id session.id idempotency-key)
-                      (nlk:make-durable-id "command")))
-         (entry (make-acp-prompt-entry :id id
-                                       :command command
-                                       :state :submitting
-                                       :text text
-                                       :message-id (or message-id command)
-                                       :idempotency-key idempotency-key)))
-    (bt2:with-lock-held (agent.lock)
-      (setf session.prompts (append session.prompts (list entry)))
-      (push command session.commands))
-    (handler-case (send-start-turn session.ws session.id text
-                                   :command-id command :images images
-                                   :target (unless session.begun session.pick))
-      (error (condition)
-        (bt2:with-lock-held (agent.lock)
-          (setf session.prompts (delete entry session.prompts :test #'eq :count 1)))
-        (acp-refuse -32603 "the prompt could not be sent: ~a" condition)))
-    :deferred))
+  ;; Do not park the only stdin reader behind a disconnected link. A
+  ;; session/cancel following this request must still reach the stop journal.
+  (flet ((writable-link ()
+           (when (eq session.link :closed)
+             (acp-refuse-unknown session.id "session ~a is closed" session.id))
+           (unless (and (eq session.link :attached) session.ws (not session.outage-deadline))
+             (acp-refuse -32603 "Gateway reconnecting. This prompt was not sent."))
+           session.ws))
+    (bt2:with-lock-held (agent.lock) (writable-link))
+    (when (and (null images) (acp-slash-command-p agent text))
+      (return-from acp-start-prompt
+        (acp-slash agent id session text :message-id message-id :idempotency-key idempotency-key)))
+    (let* ((command (if idempotency-key
+                        (acp-idempotency-command-id session.id idempotency-key)
+                        (nlk:make-durable-id "command")))
+           (entry (make-acp-prompt-entry :id id
+                                         :command command
+                                         :state :submitting
+                                         :text text
+                                         :message-id (or message-id command)
+                                         :idempotency-key idempotency-key))
+           (ws (bt2:with-lock-held (agent.lock)
+                 (prog1 (writable-link)
+                   (setf session.prompts (append session.prompts (list entry)))
+                   (push command session.commands)))))
+      ;; A failed send can still have reached the store. Reconcile this
+      ;; exact entry, even if a close callback already retired the socket.
+      (handler-case (send-start-turn ws session.id text :command-id command :images images
+                                                        :target (unless session.begun session.pick))
+        (error (condition)
+          (acp-link-lost agent session ws (princ-to-string condition))))
+      :deferred)))
 
 (defun acp-elicit-form (agent session message schema)
   "Ask the client for structured form input via ACP elicitation/create (v2) or

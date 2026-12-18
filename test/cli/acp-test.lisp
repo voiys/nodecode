@@ -1088,3 +1088,10 @@ has; PID, when given, the process it says it is. BODY's end closes its stdin."
       (is (eql 1234 (nle::acp-serving-port #p"scratch.db" 0 :managed-p (constantly nil)
                                                            :discover #'discover)))
       (is (= 1 requests)))))
+
+(deftest acp-reconnecting-refuses-new-writes-without-blocking-stop ()
+  (let ((agent (nle::make-acp-agent))
+        (session (nle::make-acp-session :id "offline" :link :lost :observed-turn "t1")))
+    (is (signals-error nle::acp-refusal (nle::acp-start-prompt agent 1 session "new" nil)))
+    (is (null (nle::acp-session-prompts session)))
+    (is (nle::acp-cancel agent session :explicit t))))
