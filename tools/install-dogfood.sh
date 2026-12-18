@@ -125,6 +125,7 @@ if [ "$os" = Darwin ]; then
     echo "install-dogfood: FAIL ($stage/nodecode still imports _dispatch_semaphore_wait)" >&2
     exit 1
   fi
+  python3 "$repo/tools/check/darwin-spawn.py" "$stage/nodecode"
   sh "$repo/tools/build/openssl/rwlock-signal-check.sh" "$stage" "$stage/nodecode"
 fi
 
